@@ -1,0 +1,32 @@
+# scale-up (task B): capacity wall at 4x params, zh corpus, 3k steps first
+bin_prefix: data/zh.train
+seq_len: 256
+batch_size: 8
+grad_accum: 4
+steps: 3000
+warmup: 300
+lr: 3.0e-4
+log_every: 100
+ckpt_every: 0
+probe_lens: [256]
+probe_pairs: 6
+runs_dir: runs
+seed: 0
+weu_aux_lambda: 0.01
+
+model:
+  variant: headmix
+  dim: 768
+  layers: 6
+  head_dim: 64
+  heads: 12
+  kv_heads: 4
+  ffn_mult: 4
+  ffn_kind: weu
+  weu_ffn: {block: 64, amp: 3, rho_target: 0.5, rho_warm: 200, rho_anneal: 800, ctrl_every: 10, ctrl_eps: 0.15, delta0: 0.8, eps_explore: 0.0, beta0: 1.0, beta1: 8.0, beta_anneal: 1200, aux_bal: 1.0, aux_burst: 0.3, delta_rel: 1, route_cap: 0.6}
+  fusion: gated
+  recipes:
+    w:
+      - [gqa, {head_dim: 64, heads: 12, kv_heads: 4, window: null}]
+      - [weu, {block: 64, mode: dense}]
+  experts: [w]

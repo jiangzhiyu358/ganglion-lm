@@ -1,0 +1,32 @@
+# 6000-step long-run: smoke rho*=0.4 + route_cap=0.6 (is the 1.251 fix inside the fuse?)
+bin_prefix: data/smoke.train
+seq_len: 256
+batch_size: 8
+grad_accum: 4
+steps: 6000
+warmup: 600
+lr: 6.0e-4
+log_every: 100
+ckpt_every: 0
+probe_lens: [256]
+probe_pairs: 6
+runs_dir: runs
+seed: 0
+weu_aux_lambda: 0.01
+
+model:
+  variant: headmix
+  dim: 384
+  layers: 6
+  head_dim: 64
+  heads: 6
+  kv_heads: 2
+  ffn_mult: 4
+  ffn_kind: weu
+  weu_ffn: {block: 64, amp: 3, rho_target: 0.4, rho_warm: 200, rho_anneal: 800, ctrl_every: 10, ctrl_eps: 0.15, delta0: 0.8, eps_explore: 0.0, beta0: 1.0, beta1: 8.0, beta_anneal: 1200, aux_bal: 1.0, aux_burst: 0.3, delta_rel: 1, route_cap: 0.6}
+  fusion: gated
+  recipes:
+    w:
+      - [gqa, {head_dim: 64, heads: 6, kv_heads: 2, window: null}]
+      - [weu, {block: 64, mode: dense}]
+  experts: [w]

@@ -1,0 +1,35 @@
+cff-version: 1.2.0
+message: "If you use the WEU operator, the paper, or the code in this repository, please cite them."
+title: "WEU: Weight Emission as a Runtime Bandwidth Knob"
+type: article
+authors:
+  - family-names: Jiang
+    given-names: Zhiyu
+    affiliation: "COFCO Joycome (Henan) Co., Ltd."
+    email: jzy_88967@163.com
+date-released: 2026-12-09
+license: MIT
+keywords:
+  - block sparsity
+  - dynamic routing
+  - spiking neuron
+  - bandwidth-bound inference
+  - firing-ratio control
+abstract: >-
+  Autoregressive decoding at batch size one is bandwidth-bound. The Weight
+  Emission Unit (WEU) puts an ANN side that owns and trains the FFN weight
+  blocks and an SNN side that decides per token whether each block is emitted,
+  before the matrix multiplication. A proportional controller outside the
+  gradient system pins the firing ratio to a target, turning it into a runtime
+  bandwidth knob. The paper reports a measured boundary map: control within
+  plus or minus 6 percent, quality cost up to 0.3 percent on saturated tasks
+  and a constant scale-dependent cost on capacity-bound text, and speed gains
+  of 1.4 to 2.0 times on CPU and 5.9 to 8.5 times with int4 and AVX2.
+
+# ---------------------------------------------------------------------------
+# Gitee repository URL is filled in. Uncomment and fill the next two lines
+# once the arXiv preprint and a Zenodo archive exist.
+# ---------------------------------------------------------------------------
+url: "https://gitee.com/zhiyu-jiang/ganglion-lm"
+# arxiv-url: "https://arxiv.org/abs/TODO_ARXIV_ID"
+# doi: "10.5281/zenodo.TODO_ZENODO_DOI"

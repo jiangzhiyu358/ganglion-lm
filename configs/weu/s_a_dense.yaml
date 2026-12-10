@@ -1,0 +1,30 @@
+# 规模摊薄实验 dense 参照臂: dim768/12L (10.11), 其余同 w_a_dense
+bin_prefix: data/smoke.train
+seq_len: 256
+batch_size: 8
+grad_accum: 4
+steps: 500
+warmup: 50
+lr: 6.0e-4
+log_every: 25
+ckpt_every: 0
+probe_lens: [256]
+probe_pairs: 6
+runs_dir: runs
+seed: 0
+weu_aux_lambda: 0.01
+
+model:
+  variant: headmix
+  dim: 768
+  layers: 12
+  head_dim: 64
+  heads: 12
+  kv_heads: 4
+  ffn_mult: 4
+  fusion: gated
+  recipes:
+    w:
+      - [gqa, {head_dim: 64, heads: 12, kv_heads: 4, window: null}]
+      - [weu, {block: 64, mode: dense}]
+  experts: [w]

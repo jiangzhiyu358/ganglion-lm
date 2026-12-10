@@ -1,0 +1,30 @@
+# scale-up quality test (10.20 wall at dim512/L8 ~3x capacity): dense control
+bin_prefix: data/zh.train
+seq_len: 256
+batch_size: 8
+grad_accum: 4
+steps: 6000
+warmup: 600
+lr: 6.0e-4
+log_every: 100
+ckpt_every: 0
+probe_lens: [256]
+probe_pairs: 6
+runs_dir: runs
+seed: 0
+weu_aux_lambda: 0.01
+
+model:
+  variant: headmix
+  dim: 512
+  layers: 8
+  head_dim: 64
+  heads: 8
+  kv_heads: 2
+  ffn_mult: 4
+  fusion: gated
+  recipes:
+    w:
+      - [gqa, {head_dim: 64, heads: 8, kv_heads: 2, window: null}]
+      - [weu, {block: 64, mode: dense}]
+  experts: [w]

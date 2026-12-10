@@ -1,0 +1,44 @@
+.venv/
+runs/
+cache/
+data/*.npy
+data/*.json
+data/*.tok.json
+data/corpus.txt
+data/corpus_zh.txt
+data/raw/
+__pycache__/
+*.pyc
+
+# downloaded base models and local browser automation state
+models/
+.playwright-cli/
+
+# ad-hoc scratch scripts, notes and screenshots (single-underscore prefix,
+# dunders like __init__.py are not matched)
+**/_[a-z0-9]*
+
+# LaTeX build artifacts (sources and PDFs stay tracked)
+*.aux
+*.log
+*.out
+*.toc
+*.fls
+*.fdb_latexmk
+*.synctex.gz
+*.bbl
+*.blg
+
+# native build outputs
+*.dll
+*.lib
+*.exp
+*.obj
+*.exe
+
+# OS noise
+Thumbs.db
+desktop.ini
+
+# arXiv upload archive (generated, do not track)
+paper/arxiv/*.tar.gz

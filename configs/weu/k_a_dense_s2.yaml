@@ -1,0 +1,30 @@
+# seed-repeat control: k_a_dense with seed 2
+bin_prefix: data/smoke.train
+seq_len: 256
+batch_size: 8
+grad_accum: 4
+steps: 2000
+warmup: 200
+lr: 6.0e-4
+log_every: 100
+ckpt_every: 0
+probe_lens: [256]
+probe_pairs: 6
+runs_dir: runs
+seed: 2
+weu_aux_lambda: 0.01
+
+model:
+  variant: headmix
+  dim: 384
+  layers: 6
+  head_dim: 64
+  heads: 6
+  kv_heads: 2
+  ffn_mult: 4
+  fusion: gated
+  recipes:
+    w:
+      - [gqa, {head_dim: 64, heads: 6, kv_heads: 2, window: null}]
+      - [weu, {block: 64, mode: dense}]
+  experts: [w]

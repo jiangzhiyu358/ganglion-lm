@@ -1,0 +1,52 @@
+bin_prefix: data/smoke.train
+seq_len: 128
+batch_size: 8
+grad_accum: 2
+steps: 300
+warmup: 30
+lr: 0.0008
+log_every: 25
+ckpt_every: 0
+probe_lens:
+- 128
+probe_pairs: 4
+runs_dir: runs/weu_mini
+seed: 0
+weu_aux_lambda: 0.01
+model:
+  variant: headmix
+  dim: 256
+  layers: 4
+  head_dim: 64
+  heads: 6
+  kv_heads: 2
+  ffn_mult: 4
+  fusion: gated
+  recipes:
+    w:
+    - - gqa
+      - head_dim: 64
+        heads: 4
+        kv_heads: 2
+        window: null
+    - - weu
+      - block: 64
+        mode: post
+        amp: 3
+        rho_target: 0.5
+        rho_warm: 150
+        rho_anneal: 500
+        ctrl_every: 10
+        ctrl_eps: 0.15
+        delta0: 0.8
+        eps_explore: 0.08
+        beta0: 1.0
+        beta1: 8.0
+        beta_anneal: 800
+        aux_bal: 1.0
+        aux_burst: 0.3
+        theta_post: 0.8
+        gamma_post: 8.0
+  experts:
+  - w
+device: cpu

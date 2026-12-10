@@ -1,0 +1,985 @@
+\documentclass[11pt]{article}
+\usepackage[margin=1in]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{hyperref}
+
+\title{WEU: Weight Emission as a Runtime Bandwidth Knob\\
+\large One operator in which an ANN learns the weights and an SNN decides whether to emit them}
+\author{Zhiyu Jiang\\
+COFCO Joycome (Henan) Co., Ltd.\\
+\texttt{jzy\_88967@163.com}}
+\date{December 8, 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Autoregressive decoding at batch size one is bandwidth-bound: every generated token
+streams the full weight set through the memory hierarchy at near-zero arithmetic
+intensity. There is a degree of freedom here that has seen little use: how many of
+those weight bytes a token actually has to read. The \emph{Weight Emission Unit}
+(WEU) puts two roles in one operator. An ANN side owns and trains the FFN weight
+blocks. An SNN side integrates a leaky membrane potential per block and decides, in
+discrete time, whether the block is emitted as a spike. The decision comes
+\emph{before} the matrix multiplication and is block-granular, so a silent block is
+never read and never multiplied. ``Whether to emit'' then sets the FLOPs and bytes
+directly. A proportional controller outside the gradient system pins the measured
+firing ratio to a target $\rho^{*}$, which becomes the compute-budget knob.
+
+Three groups of results follow, each with a boundary of its own. (1) \emph{Controllability}: across two
+model scales, three targets and two corpora, the measured firing ratio stays within
+$\pm 6\%$ of $\rho^{*}$; relativizing the emission quantum pulls the controller
+back from a pinned-floor failure (firing ratio 0.141) to the fixed point
+(0.48--0.56). (2) \emph{Quality}: on capacity-rich saturated tasks, $\rho^{*}=0.5$
+costs at most $0.3\%$ (three-seed mean $+0.20\%$; $+0.15\%$ at 6000 steps); on
+capacity-bound open text, $\rho^{*}=0.5$ pays a constant $+0.77$ nats that does not
+shrink with a $3\times$ longer budget and deepens with model scale ($+1.30$ nats at
+dim512/L8). On a real Qwen2.5-1.5B, 3000 steps of continual training bring a
+trainable block gate with LoRA (ppl 1.4970) level with a learning-rate-tuned
+dense baseline (1.5376), $2.6\%$ better; that arm substitutes a
+magnitude-plus-bias gate for the full membrane gate, so it covers quality only
+and saves no wall-clock (\S\ref{sec:real}). (3) \emph{Speed}: realization
+depends on the arena: CPU fp32 $\times 1.4$--$2.0$ (a C implementation reaches
+$\times 2.04$, $102\%$ of the
+$1/\rho$ bound), int4 with AVX2 $\times 5.9$--$8.5$, GPU offload
+(model larger than VRAM) $\times 1.99$ at $\rho=0.35$, while GPU-resident weights
+only turn profitable beyond dim $\approx 5500$--$6100$.
+
+WEU is a \emph{runtime bandwidth knob}, not a quality improvement. How many bytes
+must be read becomes a quantity that can be set continuously at inference, with no
+weight surgery after training. Task capacity sets where the cost lands.
+\end{abstract}
+
+\textbf{Keywords:} block sparsity, dynamic routing, spiking neurons, bandwidth-bound
+inference, firing-rate control
+
+\section{Introduction}
+
+Single-batch autoregressive decoding has almost no arithmetic intensity, so step
+time is dominated by moving weights \cite{roofline}. One question is rarely asked:
+\emph{how many weight bytes must actually be read for this token}. Existing routes
+do not answer it directly. Mixture-of-experts reduces activated weights by
+selecting experts \cite{moe,switch,megablocks}, but changes the network structure
+through expert duplication and capacity reallocation, and routes with a per-token
+independent softmax. Structured pruning reduces static parameter count and fixes
+the result after pruning \cite{sparsegpt,wanda}. Quantization compresses bytes per
+value, a separate matter from whether a block is read \cite{gptq}. Training-free
+activation sparsity \cite{dejavu,cats,teal,powerinfer,relustrikes} makes sparsity
+on an existing model, but the sparsity level is a passive outcome of the model and
+the data distribution, not a budget knob (\S\ref{sec:related}).
+
+WEU separates two mathematical objects and puts them back in one operator. The
+ANN side owns the FFN weight blocks $W_{(1)}\dots W_{(B)}$ and learns them from the
+task loss. The SNN side integrates a leaky membrane potential across time and
+emits an integer amplitude $a_t$ when $|v_t|\ge\Delta$, then resets by charge
+conservation. Two things follow. The decision precedes the matmul and is
+block-granular, so a silent block does not enter the computation graph and its
+weight bytes are never read (Fig.~\ref{fig:operator}). ``Whether to emit'' is no
+longer just a modulation of the representation; it fixes the FLOPs and the bytes.
+
+The paper does five things:
+\begin{enumerate}
+\item \textbf{Operator definition}: one operator, two roles; one small router
+projection plus one block-sparse matmul; the forward pass is fully discrete and
+the backward pass is continuous only at an explicit STE (\S\ref{sec:op}).
+\item \textbf{Fixed-point emission control}: a proportional controller outside the
+gradient system, a $\rho^{*}$ curriculum, and relativization of the emission
+quantum make $\rho^{*}$ a trustworthy budget knob within $\pm 6\%$ (\S\ref{sec:ctrl}).
+\item \textbf{Quality boundary}: a small cost in the saturated regime
+($\le 0.3\%$), a constant cost in the capacity-bound regime
+(+0.77--1.30 nats) that deepens with scale, plus a stabilization recipe
+(route cap and a learning-rate ceiling) (\S\ref{sec:quality}).
+\item \textbf{Speed ledger across four arenas}: CPU, C/AVX2 with int4, GPU offload,
+GPU-resident, and batched dynamic routing, each with its break-even condition
+(\S\ref{sec:speed}).
+\item \textbf{Validation on a real 1.5B model}: a zero-training gate ablation
+(gating beats random by 1.7--10 nats) and a 3000-step three-arm comparison
+(\S\ref{sec:real}).
+\end{enumerate}
+
+\section{The Operator}\label{sec:op}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{figs/fig1_operator.png}
+\caption{WEU structure. The SNN side decides, in discrete time, whether a block is
+emitted; the ANN side owns the weights. Silent blocks are skipped entirely.}
+\label{fig:operator}
+\end{figure}
+
+\subsection{Structure}
+
+The FFN output channels are split into $B$ blocks of $G=H/B$ columns
+($G\in\{64,128\}$ recommended). For each token $x_t$:
+\begin{align}
+i_t &= x_t W_r + b_r, \qquad W_r\in\mathbb{R}^{D\times B},\\
+v_t &= \lambda\odot v_{t-1} + i_t,\\
+a_t &= \mathrm{clamp}\!\left(\mathrm{trunc}(v_t/\Delta),-L,L\right),\qquad
+      \mathrm{fire}_t=\mathbf{1}[a_t\neq 0],\\
+v_t &\leftarrow v_t - \Delta\odot a_t,\\
+u_t^{(b)} &= \phi\!\left(x_tW_{(b)}+b_{(b)}\right)\quad\text{(only if }\mathrm{fire}_t^{(b)}=1\text{)},\\
+c_t^{(b)} &= \alpha\tanh\!\left(\beta a_t^{(b)}/L\right)u_t^{(b)},\qquad
+\text{out}=x_t+\hat y_t .
+\end{align}
+
+\subsection{Three properties}
+
+\textbf{Fully discrete forward.} The decision, the amplitude and the reset are
+integer or boolean operations. There is no soft gate in the forward pass.
+
+\textbf{Not emitting means not computing.} A block with $\mathrm{fire}=0$ does not
+enter the computation graph. The saving happens inside the operator.
+
+\textbf{``When to emit'' carries temporal information.} The membrane integrates
+across time, so a block can stay silent for several steps, accumulate charge and
+then fire. This is the difference from per-token independent MoE routing.
+
+The backward pass is continuous at exactly one place, an explicit
+straight-through estimator following the classical gradient estimator for
+stochastic neurons \cite{bengio}
+$a_t^{\mathrm{STE}}=v_t/\Delta+(a_t-v_t/\Delta)|_{\mathrm{detach}}$.
+$W_r,\lambda,\alpha$ receive task gradients; $W_{(b)}$ receives them only when the
+block fires (as with MoE experts); $\Delta$ is not learned but set by the
+controller. Training and inference share the same forward pass, differing only in
+an exploration switch.
+
+\subsection{Compute accounting}
+
+\begin{center}
+\begin{tabular}{ll}
+\toprule
+Component & Cost \\
+\midrule
+Router projection $xW_r$ & $D\times B$ per token, relative overhead $\approx B/H=1/G$ ($1.6\%$ at $G=64$) \\
+Main matmul & fired blocks only, FLOPs $\approx \rho^{*}\times$ full \\
+Membrane / quantization / gate & $B$-dimensional elementwise, negligible \\
+Training & sparse forward identical to inference, no dense reference pass \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\subsection{Experimental setup at a glance}\label{sec:setup}
+
+Tables~\ref{tab:setup} and~\ref{tab:setup2} collect the scale, data, budget and
+hardware of every experiment in this paper. Unless stated otherwise, training uses the headmix
+variant (GQA attention, WEU SwiGLU FFN, block size 64, \texttt{ffn\_mult=4}),
+sequence length 256, batch $8\times$ grad-accum $4=8192$ tokens per step, and
+AdamW. The emission curriculum constants are \texttt{rho\_warm=200},
+\texttt{rho\_anneal=800}, $\beta$ from 1.0 to 8.0 over 1200 steps, a controller
+update every 10 steps with \texttt{ctrl\_eps=0.15}, \texttt{delta0=0.8} and
+\texttt{eps\_explore=0}.
+
+\begin{table}[t]
+\centering
+\footnotesize
+\begin{tabular}{p{1.8cm}p{2.5cm}p{2.1cm}p{2.2cm}p{1.9cm}p{2.4cm}}
+\toprule
+Experiment & Model / scale & Data & Budget & Hardware & Key settings \\
+\midrule
+\S\ref{sec:ctrl} deployment caliber & dim384/6L (10.4M), dim768/12L (82.9M) &
+smoke (47.8M tokens, vocab 141) & 500 steps, warmup 50 & RTX 3060 Laptop 6GB &
+lr 6e-4; $\rho^{*}\in\{0.25,0.5,0.75\}$ \\
+\S\ref{sec:quality} saturated quality & dim384/6L, 6 heads / 2 kv, 24 blocks &
+smoke & 2000 steps (warmup 200) / 6000 (600), seeds 0/1/2 & same &
+lr 6e-4; $\rho^{*}\in\{0.5,0.6,0.7\}$ \\
+\S\ref{sec:quality} low-$\rho$ cliff & same & smoke & 2000 / 6000 steps & same &
+$\rho^{*}\in\{0.35,0.4\}$; repair arm \texttt{route\_cap=0.6} \\
+\S\ref{sec:quality} capacity wall & dim384/6L, dim512/L8 (8 heads / 2 kv) &
+zh open corpus (893M tokens, vocab 8192) & 2000 / 6000 steps & same &
+fire arm lr 3e-4 with \texttt{route\_cap=0.6}; $\rho0.7$ no-cap arm lr 6e-4 \\
+\bottomrule
+\end{tabular}
+\caption{Training-side experiments: scale, data, budget, hardware and the
+settings that matter.}
+\label{tab:setup}
+\end{table}
+
+\begin{table}[t]
+\centering
+\footnotesize
+\begin{tabular}{p{1.8cm}p{2.5cm}p{2.1cm}p{2.2cm}p{1.9cm}p{2.4cm}}
+\toprule
+Experiment & Model / scale & Data & Budget & Hardware & Key settings \\
+\midrule
+\S\ref{sec:speed} CPU fp32 & pure SwiGLU FFN stack, S 0.07B / M 0.55B / L 1.11B &
+synthetic weights & single-token GEMV ($B=1$) & Ryzen 7 5800H, 8 threads &
+fp32; 128-row blocks; row-contiguous down weights, skipped bytes never touched \\
+\S\ref{sec:speed} C / AVX2 int4 & same geometry & synthetic & same & same &
+MSVC \texttt{/O2 /openmp}; AVX2 \texttt{pshufb}+\texttt{blendv} with dual
+accumulator FMA \\
+\S\ref{sec:speed} GPU offload & 24 layers dim2048/hidden5632, $\approx 8.2$GB fp32 &
+synthetic & $B=1$ & RTX 3060 6GB, PCIe 6.7 GB/s measured &
+slab aggregation with double buffering \\
+\S\ref{sec:speed} GPU-resident & fp16 FFN stacks dim512/L8, 1024/L8, 2048/L16,
+4096/L8, 6144/L6, 8192/L4 & synthetic & $B=1$ & RTX 3060 Laptop &
+CUDA Graph versus eager \\
+\S\ref{sec:speed} batched routing & dim1024/L8, dim4096/L4, blocks 128 / 256 &
+synthetic & $B\in\{64,\dots,4096\}$ & RTX 3060 exclusive, fp16 CUDA Graph &
+$\text{cap}=\lceil\rho B\times1.25\rceil$, padding to a constant-zero row \\
+\S\ref{sec:real} zero-training gate & Qwen2.5-0.5B / 1.5B, fp16 &
+\texttt{corpus.txt}, 300k tokens & inference only & local RTX 3060 6GB &
+CTX 2048, block 64; magnitude gate versus same-rate random gate \\
+\S\ref{sec:real} 1.5B three arms & Qwen2.5-1.5B, frozen base + LoRA ($r=8$,
+scale 2.0) + per-block gate bias & first 1.5M tokens of \texttt{corpus.txt}
+(1.2M train / 300k eval) & 3000 steps $\times8192\approx24.6$M tokens (training
+slice repeated about 20 times) & ModelScope free A10 24GB &
+CTX 1024, $1\times8$ micro-batches, AdamW wd 0, grad clip 1.0, seed 42,
+$\tau$ 0.25$\to$0.02 \\
+\bottomrule
+\end{tabular}
+\caption{Systems and real-model experiments: scale, data, budget, hardware and
+the settings that matter.}
+\label{tab:setup2}
+\end{table}
+
+\section{Fixed-Point Emission Control}\label{sec:ctrl}
+
+\subsection{The controller}
+
+A learnable threshold traded against penalty terms has two collapse directions
+(never fire, always fire). WEU instead runs a proportional controller outside the
+gradient system, every $K$ steps:
+\[
+\Delta_b \leftarrow \Delta_b\cdot
+\mathrm{clip}\!\left(\hat\rho_b/\rho^{*},\,1-\epsilon_c,\,1+\epsilon_c\right),
+\]
+where $\hat\rho_b$ is an EMA of block $b$'s firing ratio. Too few firings lower
+$\Delta$, too many raise it, so both collapse directions are pulled back. A
+$\rho^{*}$ curriculum holds $1.0$ for $N_{\text{warm}}$ steps as a dense warm-up,
+then anneals linearly to the target, moving the network from dense to sparse
+without a cliff. Load balance uses an MoE-style
+$L_{\text{balance}}=B\sum_b f_b\bar p_b$; burstiness uses a sliding-window one-sided
+bound $L_{\text{burst}}$.
+
+\subsection{Relativizing the emission quantum}
+
+An absolute threshold is diluted when activations shrink globally: with $\delta$
+pinned at its floor of 0.05 the firing ratio still fell to 0.141 and the controller
+lost authority. Switching to relative units, $s=\mathrm{EMA}_{0.05}(|i|)$ and
+effective quantum $\delta\cdot s$, changes the semantics from ``an absolute
+voltage threshold'' to ``a multiple of the typical per-step current''
+(Fig.~\ref{fig:deltarel}).
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.8\linewidth]{figs/fig10_delta_rel.png}
+\caption{Relativizing the emission quantum pulls the firing ratio from a pinned
+floor back to the $\rho^{*}=0.5$ fixed point.}
+\label{fig:deltarel}
+\end{figure}
+
+\begin{center}
+\begin{tabular}{lcc}
+\toprule
+Metric & absolute $\delta$ & relative $\delta$ \\
+\midrule
+Late fire\_mean ($\rho^{*}=0.5$) & 0.141 (out of control) & 0.481--0.556 ($\pm 6\%$) \\
+Worst-module fire\_min & 0.082 & 0.41--0.49 \\
+Late $\delta$ & 0.05 (pinned at floor) & $\approx 0.55$ \\
+Steady throughput & 22.9k tok/s & 22.2k tok/s (74\% of dense) \\
+val ppl & 1.16460 & 1.16538 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+The benefit is controllability, not speed and not quality.
+
+\subsection{Deployment-caliber measurement}
+
+Early evaluations systematically over-reported the firing ratio (0.72--0.78).
+The cause was training-time exploration contaminating the activation
+distribution; with exploration disabled (now the default) training and evaluation
+agree (Fig.~\ref{fig:rhopin}). The table below is the 500-step smoke task, with
+dense baselines 1.16157 (dim384) and 1.16188 (dim768):
+
+\begin{center}
+\begin{tabular}{cccc}
+\toprule
+Nominal $\rho^{*}$ & measured fire\_mean & val ppl & vs dense \\
+\midrule
+0.25 & 0.254 & 1.17360 & $+1.04\%$ \\
+0.50 & 0.493 & 1.16531 & $+0.32\%$ \\
+0.75 & 0.745 & 1.16628 & $+0.41\%$ \\
+0.50 (dim768) & 0.517 & 1.16577 & $+0.33\%$ \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.85\linewidth]{figs/fig2_rho_pin.png}
+\caption{The firing ratio stays pinned at its target across corpora, scales and
+targets (6000-step runs).}
+\label{fig:rhopin}
+\end{figure}
+
+\section{Quality Boundary}\label{sec:quality}
+
+\subsection{Saturated tasks}
+
+A dim384/6L model saturates on the smoke corpus by 2000 steps
+(dense 1.16137 $\to$ 1.1612 at 6000 steps). FFN emission at $\rho^{*}=0.5$ costs:
+
+\begin{center}
+\begin{tabular}{cccc}
+\toprule
+Budget & dense & fire $\rho^{*}=0.5$ & gap \\
+\midrule
+2000 steps & 1.16137 & 1.16363 & $+0.19\%$ \\
+6000 steps & 1.1612 & 1.1629 & $+0.15\%$ \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+Three seeds at 2000 steps: dense 1.16137/1.16145/1.16142, fire
+1.16363/1.16469/1.16283, i.e.\ $+0.19\%/+0.28\%/+0.12\%$ (mean $+0.20\%$). The
+$\rho^{*}=0.6$ and $0.7$ points are $+0.24\%$ and $+0.32\%$; the differences lie
+inside seed noise, so the robust statement is ``consistently $\le 0.3\%$ and flat''
+(Fig.~\ref{fig:quality}).
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{figs/fig3_quality_rho.png}
+\caption{Quality versus target firing ratio on a saturated task. Left: full range,
+where $\rho^{*}\le 0.4$ diverges without the route cap. Right: zoom on
+$\rho^{*}\ge 0.5$, where the cost is flat within $0.3\%$.}
+\label{fig:quality}
+\end{figure}
+
+\subsection{The low-$\rho$ cliff and its repair}
+
+Without protection, $\rho^{*}\le 0.4$ diverges ($\rho=0.4\to$ ppl 2.368,
+$\rho=0.35\to$ 2.735). The failure chain is: capacity pressure in the last layer
+$\to$ router row norms blow up (healthy $\approx 0.1$, diverged arms 0.78--18.8)
+$\to$ the effective threshold is raised through scale coupling $\to$ the controller
+chases the firing ratio $\to$ emission degenerates to near-uniform random
+(inter-block cv 0.08 versus 0.3--0.6 when healthy). \emph{A pinned firing ratio
+does not mean a selective one.}
+
+The repair projects and clamps the router row norms (\texttt{route\_cap}, disabled
+by default). At 2000 steps $\rho=0.4$ with the cap reads 1.2511 ($+7.7\%$), but
+that is undertraining: by 6000 steps it converges to 1.1650 ($+0.33\%$) with no
+loss spikes.
+
+\subsection{The capacity wall}
+
+On open text (Chinese corpus, 893M tokens, vocab 8192) the picture inverts:
+
+\begin{center}
+\begin{tabular}{cccc}
+\toprule
+Scale & dense 6k & fire 6k & gap \\
+\midrule
+dim384/L6 & 25.03 & 53.85 ($\rho0.5$+cap+lr 3e-4) & $+0.766$ nats ($\times 2.15$) \\
+dim512/L8 & 22.05 & 80.98 ($\rho0.5$+cap) & $+1.301$ nats ($\times 3.67$) \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.85\linewidth]{figs/fig4_capacity_wall.png}
+\caption{The firing ratio is the capacity budget. On a saturated task the cost is
+negligible; on capacity-bound text it is a wall that deepens with scale.}
+\label{fig:wall}
+\end{figure}
+
+Three readings follow from Fig.~\ref{fig:wall}. (i) The wall does not vanish with
+budget. The gap is $+0.75$ nats at 2000 steps and $+0.766$ nats at 6000 steps, so a
+$3\times$ budget changes nothing. (ii) The wall deepens with scale. A
+$3.3\times$ parameter increase raises the gap from $+0.77$ to $+1.30$ nats, which
+means the cost of emission is an opportunity cost that grows with model potential,
+not a fixed tax. (iii) Raising $\rho$ does not buy a way out either. At
+$\rho=0.7$ without a cap the loss does not explode, but the model drives $\alpha$
+of four layers to near zero, switching the emission path off to relieve the
+pressure, and ends at 59.71, worse than the 53.85 of $\rho=0.5$ with a cap and
+half the learning rate.
+
+Stabilization recipe: \textbf{route\_cap $=0.6$ always on; peak learning rate at
+most half the usual value} (3e-4 completes 6000 steps cleanly on the Chinese
+corpus, 6e-4 loses the last layer at both $\rho$ values).
+
+\section{Speed Ledger}\label{sec:speed}
+
+\subsection{CPU, bandwidth-bound, fp32}
+
+Ryzen 7 5800H, 8 threads, batch-one GEMV, 128-row blocks, row-contiguous down
+weights, skipped blocks never touched. Measured clone bandwidth is 16.96 GB/s and
+the dense variants stream at 17.7--23.4 GB/s, i.e.\ already at the memory limit.
+
+\begin{center}
+\begin{tabular}{cccc}
+\toprule
+Size & dense & $\rho0.5$ & $\rho0.35$ \\
+\midrule
+S 0.07B & 14.58 ms & 10.20 ($\times 1.43$) & 8.03 ($\times 1.82$) \\
+M 0.55B & 99.62 ms & 59.61 ($\times 1.67$) & 40.79 ($\times 2.44$) \\
+L 1.11B & 176.48 ms & 112.66 ($\times 1.57$) & 77.25 ($\times 2.28$) \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\subsection{C/OpenMP and AVX2 int4}
+
+Translating the same geometry to C (MSVC \texttt{/O2 /openmp}) recovers the Python
+loop tax: at size L, $\rho=0.5$ reaches $\times 2.04$, i.e.\ $102\%$ of the
+$1/\rho=2.0$ bound. int4 only pays off with a real SIMD unpack: with scalar nibble
+unpacking, int4 dense is $28\%$ \emph{slower} than fp32 dense; with AVX2
+(\texttt{pshufb} + \texttt{blendv} + dual-accumulator FMA) it flips.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{figs/fig5_cpu_speed.png}
+\caption{CPU decode at batch one. Left: absolute time. Right: speedup over the
+fp32 dense baseline; quantization and emission compose multiplicatively.}
+\label{fig:cpu}
+\end{figure}
+
+\begin{center}
+\begin{tabular}{lcc}
+\toprule
+Arm & M 0.55B & L 1.11B \\
+\midrule
+fp32 dense (scalar C baseline) & 87.28 ms & 173.61 ms \\
+int4 dense (AVX2) & 25.74 ($\times 3.39$) & 49.04 ($\times 3.54$) \\
+int4 $\rho0.5$ (AVX2) & 14.66 ($\times 5.95$) & 27.47 ($\times 6.32$) \\
+int4 $\rho0.35$ (AVX2) & 11.39 ($\times 7.66$) & 20.45 ($\times 8.49$) \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+Skipping a block also skips its unpack arithmetic, so emission composes with
+quantization at $\times 1.76$--$1.79$ without discount (Fig.~\ref{fig:cpu}). The kernels are packaged as
+a library (portable scalar and AVX2 from one source file), cross-validated against
+a torch reference on four arms (relative error $4.2\times10^{-8}$), with the scalar
+and AVX2 builds bitwise identical.
+
+\subsection{GPU offload (model larger than VRAM)}
+
+Twenty-four layers at dim2048/hidden5632 ($\approx 8.2$ GB of fp32 weights) exceed a
+6 GB card, so weights live in host memory and stream over PCIe per token (6.7 GB/s
+measured, narrower than CPU memory). Fine-grained DMA is the wrong usage (1 MB
+blocks, about 1600 transfers per token, $\times 0.81$ at $\rho=0.5$). With slab
+aggregation and double buffering:
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.75\linewidth]{figs/fig6_offload.png}
+\caption{GPU offload over PCIe. $\rho=0.35$ nearly halves step time; $\rho=0.5$ is
+eaten by the Python-side gather tax, a measurement artifact rather than an
+operator cost.}
+\label{fig:offload}
+\end{figure}
+
+\begin{center}
+\begin{tabular}{cccc}
+\toprule
+Variant & ms/token & vs dense & realization \\
+\midrule
+dense\_pipe (3.09 GB/token) & 532.2 & 1.00 & 5.8 GB/s achieved \\
+batched $\rho=0.35$ & 267.6 & $\times 1.99$ & 70\% \\
+batched $\rho=0.5$ & 664.1 & $\times 0.80$ & eaten by gather tax \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+The $\rho=0.5$ anomaly is an implementation artifact: Python-side
+\texttt{index\_select+clone} gather cost grows linearly with $\rho$ (148.7 ms per
+token at $\rho=0.35$, 266.0 ms at $\rho=0.5$), while dense streams whole matrices
+with zero gather cost. \textbf{Deployment constraint}: emission granularity must
+match the transport medium. 128-row blocks are fine on-chip or in memory, but
+across PCIe the transfers should be aggregated per layer or per slab
+(Fig.~\ref{fig:offload}).
+
+\subsection{GPU-resident weights: a crossover region, not a dead zone}
+
+The loss is the ratio of a constant per-block kernel floor to the saved HBM
+streaming time, which grows linearly with dim; hence dim, not depth, decides. With
+CUDA Graphs stripping the Python launch tax:
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.85\linewidth]{figs/fig7_gpu_crossover.png}
+\caption{GPU-resident realization versus FFN width. $\rho=0.5$ turns positive at
+dim $\approx 5500$--$6100$; the eager path never does.}
+\label{fig:crossover}
+\end{figure}
+
+\begin{center}
+\begin{tabular}{ccccc}
+\toprule
+Size & GB/token & dense ms & $\rho0.5$ & $\rho0.35$ \\
+\midrule
+dim512/L8 & 0.032 & 0.271 & $\times 0.419$ & $\times 0.606$ \\
+dim1024/L8 & 0.129 & 0.574 & $\times 0.454$ & $\times 0.614$ \\
+dim2048/L16 & 1.031 & 4.408 & $\times 0.547$ & $\times 0.799$ \\
+dim4096/L8 & 2.016 & 6.935 & $\times 0.755$ & $\times 1.079$ \\
+dim6144/L6 & 0.844 & 3.197 & $\times 1.064$ & $\times 1.539$ \\
+dim8192/L4 & 0.750 & 2.738 & $\times 1.231$ & $\times 1.781$ \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+Two boundaries come out of this. The eager path stays at $\times 0.05$--$0.17$
+throughout, so \textbf{GPU deployment requires CUDA Graphs or kernel fusion}.
+Faster cards push the crossover out, not in: with 5--9$\times$ faster HBM, the same
+dim becomes more overhead-bound (Fig.~\ref{fig:crossover}).
+
+\subsection{Batched dynamic routing ($B>1$)}
+
+For batched inference the grouped-GEMM kernel floor is constant while saved FLOPs
+grow linearly with $B$, so a crossover must exist. A first experiment set
+$\text{cap}=\max(B,1)$, feeding every block a full $B$ rows of which most were
+padding; the grouped arm then spent exactly the dense FLOPs plus a splitting tax,
+and the ``never profitable'' conclusion was an artifact of that bug. With
+$\text{cap}=\lceil\rho B\times 1.25\rceil$, padding pointing at a constant-zero
+dummy row, and a multi-level grid:
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.85\linewidth]{figs/fig9_batch.png}
+\caption{Batched routing: grouped/dense throughput ratio versus batch size.}
+\label{fig:batch}
+\end{figure}
+
+\begin{center}
+\begin{tabular}{lccccccc}
+\toprule
+Configuration & $B$=64 & 128 & 256 & 512 & 1024 & 2048 & 4096 \\
+\midrule
+dim4096 b256 $\rho0.35$ & 0.73 & 0.94 & \textbf{1.15} & \textbf{1.12} & \textbf{1.20} & \textbf{1.16} & \textbf{1.11} \\
+dim1024 b256 $\rho0.35$ & 0.44 & 0.90 & 0.76 & 0.91 & \textbf{1.06} & 1.00 & \textbf{1.17} \\
+dim4096 b256 $\rho0.50$ & 0.71 & 0.78 & 0.87 & 0.83 & 0.83 & -- & -- \\
+dim1024 b128 $\rho0.35$ & 0.25 & 0.52 & 0.45 & 0.58 & 0.64 & -- & -- \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+The deployment rule: \textbf{batched GPU inference benefits from emission only
+with blocks $\ge 256$ and $\rho\le 0.35$}; $\rho=0.5$ stays at
+$\times 0.6$--$0.87$ with torch-level grouping and needs larger batches or a fused
+kernel (Fig.~\ref{fig:batch}).
+
+\subsection{Four arenas, summarized}
+
+\begin{center}
+\begin{tabular}{llll}
+\toprule
+Arena & Pipe width & $\rho=0.5$ outcome & Mechanism \\
+\midrule
+GPU-resident & HBM, 290 GB/s achieved & $\times 0.42$--$1.23$ (dim crossover) & overhead-bound, crossover region \\
+CPU decode fp32 & DDR4, 17 GB/s & $\times 1.43$--$2.04$, 78--102\% & bandwidth-bound, bytes are milliseconds \\
+CPU decode int4+AVX2 & same & $\times 5.95$--$6.32$ ($\rho0.35$: $\times 7.66$--$8.49$) & quantization $\times$ emission \\
+GPU offload & PCIe, 6.7 GB/s & $\times 1.99$ at $\rho0.35$ & narrower pipe, knob worth more \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\section{Validation on a Real Pretrained Model}\label{sec:real}
+
+\subsection{Zero-training gate ablation}
+
+The emission gate is attached directly to Qwen2.5 base weights with no training:
+the score is block-wise $|h|$ times the norm of the corresponding $W_{\text{down}}$
+columns, top-$\rho$ per token, with a same-rate random gate as control. 300k
+English wiki tokens, context 2048, fp16.
+
+\begin{center}
+\begin{tabular}{llcc}
+\toprule
+Model & Gate & $\rho=0.5$ & $\rho=0.35$ \\
+\midrule
+Qwen2.5-0.5B (dense 1.817) & proxy & $+0.729$ nats ($\times 2.07$) & $+3.051$ nats ($\times 21.1$) \\
+ & random & $+10.036$ nats & $+13.433$ nats \\
+Qwen2.5-1.5B (dense 1.691) & proxy & $\mathbf{+0.184}$ nats ($\times 1.20$) & $\mathbf{+0.918}$ nats ($\times 2.50$) \\
+ & random & $+1.911$ nats ($\times 6.76$) & $+9.731$ nats \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+Two conclusions. Block importance carries a large amount of information: at equal
+firing ratio the gate beats random by 1.7--10 nats, so the saved compute has to be
+cut in the right places. Capacity pressure relaxes with scale: 0.5B$\to$1.5B
+narrows the $\rho=0.5$ gap from $+0.73$ to $+0.18$. Read together with the
+toy-model starvation regime, this points to one quantity: wall height is a
+function of the parameter-to-effective-capacity ratio.
+
+\subsection{3000-step three-arm comparison}
+
+Qwen2.5-1.5B on an A10 24GB, context 1024, seed 42, 3000 steps ($\approx 24.6$M
+tokens). All three arms share the same slices (the first 1.5M tokens of
+\texttt{data/corpus.txt} after tokenization: 1.2M for training, 300k for
+evaluation), the base model is frozen, and only LoRA is trained (r$=8$,
+scale $=2.0$, on the gate, up and down projections).
+
+\textbf{The gate in this arm is not the full WEU operator.} It is a
+magnitude-plus-trainable-bias block gate: the score is
+the block-wise sum of $|h|$ times a precomputed mean $W_{\text{down}}$ block
+column norm, plus a per-block trainable bias $b$; during training the mask is
+$\sigma((\text{score}-\text{quantile}_{1-\rho})/\tau)$ with $\tau$ annealed from
+0.25 to 0.02 over the first $70\%$ of steps, and evaluation uses a hard top-$k$.
+There is no membrane potential, no $\Delta$ controller and no post-emission
+reset, and no wall-clock is saved (the mask multiplies activations while the
+matmul stays dense). This section therefore validates that a trainable block
+gate plus LoRA can remove half of the FFN intermediate channels on a real 1.5B
+model without a quality loss. It does not show that the full WEU operator holds
+end-to-end at 1.5B. The full membrane gate with its controller has only been run on 1--80M toy
+models (\S\ref{sec:ctrl}, \S\ref{sec:quality}).
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.7\linewidth]{figs/fig8_1p5b.png}
+\caption{Qwen2.5-1.5B after 3000 steps. WEU matches the learning-rate-tuned dense
+baseline and is $2.6\%$ better.}
+\label{fig:real}
+\end{figure}
+
+\begin{center}
+\begin{tabular}{ccccc}
+\toprule
+Arm & lr & late soft-fired & end loss & eval ppl \\
+\midrule
+dense & 2e-4 & 1.0000 & 0.5547 & 1.7388 \\
+dense & 1e-4 & 1.0000 & 0.4309 & \textbf{1.5376} \\
+fire (WEU gate, $\rho^{*}=0.5$) & 2e-4 & 0.5008 & 0.4012 & \textbf{1.4970} \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{figs/fig11_1p5b_curves.png}
+\caption{Training curves on Qwen2.5-1.5B. Left: all three arms bottom out near
+0.24 and then drift up; the drift is smaller at a lower learning rate, but the
+training slice is repeated about 20 times, so it cannot be attributed to the
+learning rate alone. Right: the measured firing ratio falls from 0.5197 to
+0.5008, tracking the temperature schedule rather than a controller.}
+\label{fig:curves}
+\end{figure}
+
+The measured firing ratio falls monotonically from 0.5197 to 0.5008 and stays
+there, while the dense arms sit at 1.0 by construction (Fig.~\ref{fig:curves}).
+\textbf{This trajectory is not evidence that the controller fixed point
+reproduces at 1.5B}: in this arm the firing ratio is set by construction (the
+threshold is the per-token $1-\rho$ quantile of the score), the soft mask sits
+slightly above $\rho$ purely because $\tau>0$, and the descent from 0.5197 to
+0.5008 ends exactly at step 2100, the step where $\tau$ reaches its floor
+($0.7\times3000$). From there on both $\tau$ and the firing ratio stay constant.
+The curve is a record of temperature annealing, not of closed-loop control. The
+$\pm 6\%$ controller evidence remains the toy-model experiments of
+\S\ref{sec:ctrl}.
+
+On quality, fire is level with the \emph{learning-rate-tuned} dense baseline and
+$2.6\%$ better (gap $0.027$ nats, Fig.~\ref{fig:real}).
+
+The training-loss curves add one observation and one confound. All three arms
+bottom out near 0.24 at steps 200--500 and then drift upward: dense at 2e-4
+drifts to 0.55, dense at 1e-4 to 0.43, fire to 0.40, so the violent drift of the
+dense arm at 2e-4 is not a property of full updates but of the learning rate.
+\textbf{The confound}: the training slice holds only 1.2M tokens while
+$3000\times8192\approx24.6$M tokens are consumed, so the same data is repeated
+about 20 times. An upward drift after an early minimum is exactly what repeated
+small-data training looks like, and we ran no non-repeating control, so the
+smaller drift of the fire arm \emph{cannot} be read as better resistance to
+overfitting. The reported perplexities are measured on the held-out 300k tokens
+under an identical protocol for all three arms.
+
+One correction. An earlier version of this comparison used dense at lr 2e-4
+(1.7388) as the baseline and reported a $0.150$-nat advantage. That advantage was
+a learning-rate artifact: lowering the dense learning rate to 1e-4 alone recovers
+$0.123$ nats. Everything here uses the tuned baseline.
+
+\section{Related Work}\label{sec:related}
+
+\subsection{Training-free activation sparsity (the closest family)}
+
+This family makes sparsity on an \emph{existing} model without training, against
+WEU's end-to-end trained gate.
+
+\textbf{Deja Vu} \cite{dejavu} introduces contextual sparsity: a small,
+input-dependent subset of attention heads and MLP parameters suffices to
+approximate the dense model's output. Lightweight predictors select that subset
+online, and an asynchronous, hardware-aware implementation gives more than
+$2\times$ speedup over FasterTransformer and more than $6\times$ over
+HuggingFace on OPT-175B, while preserving quality and in-context learning.
+\textbf{CATS} \cite{cats} casts sparsity as a new thresholded activation
+function, keeping downstream performance within $1$--$2\%$ of the base model at
+$50\%$ activation sparsity on Mistral-7B and Llama2-7B without fine-tuning, with
+custom GPU kernels delivering roughly $15\%$ lower generation latency.
+\textbf{TEAL} \cite{teal} takes the simplest route, magnitude-based activation
+sparsity on hidden states across the whole model, reaching $40$--$50\%$
+model-wide sparsity on Llama-2/3 and Mistral 7B--70B with small quality loss, and
+$1.53\times$/$1.8\times$ decoding speedups at $40\%$/$50\%$ sparsity through
+sparsity-aware kernels; it is also compatible with weight quantization.
+\textbf{ReLU Strikes Back} \cite{relustrikes} argues for reinstating ReLU in LLMs,
+cutting inference compute and weight movement to about one third with almost no
+loss in convergence or performance. \textbf{PowerInfer} \cite{powerinfer} attacks
+the system side: it exploits the power-law distribution of neuron activation to
+keep hot neurons on the GPU and cold ones on the CPU, and reports up to
+$11.69\times$ over llama.cpp on a single RTX 4090.
+
+Three differences matter.
+
+\begin{enumerate}
+\item \textbf{What is sparse.} In this family sparsity is defined over
+\emph{activations and neurons} (which rows or columns are computed); in WEU it is
+defined over \emph{whether a weight block is read at all}. The former only pays
+off if a kernel rewrites a dense matmul into gather-plus-matmul, so realization is
+governed by kernel quality; the latter is natively a block-sparse matmul, which is
+why the CPU and C paths realize $100\%$ or more of the $1/\rho$ bound
+(\S\ref{sec:speed}).
+\item \textbf{Whether the gate is trained.} These methods leave the weights and
+the gate untrained (Deja Vu's predictors are cheap per-layer classifiers trained
+offline, not a change to the main weights), so $\rho$ is a passive consequence of
+the model and the data and cannot be used as a budget knob after deployment. WEU
+makes the firing ratio a closed-loop controlled quantity that is pinned to
+$\rho^{*}$ within $\pm 6\%$. Controllability is the one axis where WEU is ahead.
+\item \textbf{Timing.} These methods decide per token independently; WEU's
+membrane integrates across time steps, so a block can stay silent and then fire
+(\S\ref{sec:op}). This is \emph{not} separately ablated in our experiments, so
+``temporal integration helps'' remains a design claim rather than a verified
+result.
+\end{enumerate}
+
+The other side: this family has far stronger quality-and-speed evidence on real
+models (7B--175B, real downstream tasks, real wall-clock). Our
+strongest 1.5B result (\S\ref{sec:real}) is a relative perplexity comparison under
+continual training on a shared corpus, not a comparison under TEAL's or CATS'
+setup, so \emph{no claim of superiority over these methods is made}
+(\S\ref{sec:limits}).
+
+\subsection{Mixture-of-experts}
+
+Sparsely-gated expert layers \cite{moe} and Switch Transformer's single-expert
+simplification \cite{switch} are the classical route, with block-sparse training
+systems such as MegaBlocks \cite{megablocks} on the systems side. WEU routes
+inside a single dense FFN, deciding only which weight blocks emit: there is no
+expert duplication and no capacity reallocation, the parameter count is
+unchanged, the gate criterion is content \emph{plus} timing rather than
+content-to-subnetwork selection, and routing costs one $D\times B$ projection,
+about $1/G$ of the main matmul. MoE routing is also a learned discrete choice, but
+MoE has no firing ratio that can be closed-loop controlled: load-balancing losses
+are a soft constraint, not a fixed-point controller.
+
+\subsection{Pruning and quantization}
+
+Pruning methods \cite{sparsegpt,wanda} reduce parameters \emph{statically} and
+cannot yield on demand after deployment; WEU's $\rho$ is a per-token runtime
+quantity and training and inference share the same forward pass, so there is no
+dense-to-sparse conversion error. Quantization \cite{gptq} compresses bytes per
+value and is orthogonal to whether a block is read: we measure int4 at
+$\times 3.4$--$3.5$ over the scalar fp32 dense baseline, which multiplies with
+$\times 1.76$--$1.79$ from emission for a combined $\times 5.9$--$8.5$. WEU is
+therefore best positioned as a layer that \emph{composes with} quantization and
+pruning, not one that replaces them.
+
+\subsection{Spiking neural networks}
+
+WEU borrows the event mechanism of SNNs (leaky membrane integration, threshold
+emission and post-emission reset) but needs no neuromorphic hardware: the
+decision, amplitude and reset are integer or boolean operations on standard
+silicon. Spike-driven Transformer V2 \cite{sdtrv2} represents the
+opposite target: building spike-driven computation into the Transformer
+architecture for sparse-kernel hardware and energy efficiency, rather than
+saving bytes on general-purpose CPUs and GPUs. WEU is \emph{not} an SNN model:
+weight learning, activations and normalization are conventional ANN components,
+and spikes serve only as the gate for ``emit or not''.
+
+\subsection{Bandwidth analysis and linear-time sequence models}
+
+Every speed claim here is framed by the Roofline model \cite{roofline}: at batch
+size one, decoding sits under the bandwidth roof, so reading fewer bytes is
+equivalent to spending less time, and $\rho^{*}$ directly sets how many bytes are
+read. This also explains why GPU-resident weights lose before they win
+(arithmetic intensity is high and bandwidth relatively abundant) while CPU and
+offload realize the saving immediately. As a contrast, Mamba \cite{mamba} reduces
+decoding cost along a different axis, using selective state spaces for
+linear-time sequence modeling with no KV cache; it saves attention and cache
+traffic, not FFN weight movement, so Mamba complements WEU at the FFN layer
+instead of competing with it. Our experiments use Qwen2.5 \cite{qwen25} as the
+base model.
+
+\section{Limitations and Threats to Validity}\label{sec:limits}
+
+\begin{enumerate}
+\item \textbf{Not tuned-versus-tuned.} The fire arm was trained only at
+lr $=2$e-4, so \S\ref{sec:real} is not a comparison of two optimally tuned
+configurations; the direction of fire at 1e-4 is unknown.
+\item \textbf{Scale and corpus.} The 1.5B arms use one seed, 3000 steps, and a
+corpus that lies inside Qwen's training distribution, so absolute perplexities are
+not comparable with external work; only the same-caliber relative gap is. The
+shape of the capacity wall comes from 1--8M toy models and one small corpus.
+\item \textbf{Hardware coverage.} Speed conclusions come from one consumer laptop
+(RTX 3060 6GB, Ryzen 7 5800H) and one A10. On datacenter cards the GPU-resident
+crossover moves further out. The dim6144/8192 rows are depth-reduced FFN stacks
+that demonstrate a mechanism trend, not end-to-end numbers for a specific large
+model.
+\item \textbf{No baseline methods.} We do not compare against MoE, structured
+pruning or block-sparse baselines under identical settings, and we do not compare
+against the training-free activation-sparsity family (Deja Vu, CATS, TEAL) on the
+same model and corpus, so no claim of superiority over existing operators is
+made; \S\ref{sec:related} only analyses mechanism-level differences.
+\item \textbf{Training side.} On ordinary GPUs training throughput is a constant
+25--30\% lower (block-GEMM fragmentation, the membrane loop scanning all blocks,
+narrow-block tensor-core inefficiency), independent of scale and of $\rho^{*}$. The
+real saving is in FLOPs and bandwidth, not wall-clock.
+\item \textbf{Engineering debt.} Checkpoints do not store optimizer state, so an
+interrupted run loses about 0.4 nats on resume. All numbers reported here come from
+uninterrupted runs.
+\end{enumerate}
+
+\section{Reproducibility}
+
+\begin{itemize}
+\item Operator: \texttt{src/ganglion/weu.py} (route cap, delta relativization,
+clean-mask tuple).
+\item Training and evaluation: \texttt{scripts/train\_weu\_real.py},
+\texttt{scripts/eval\_weu\_real.py}, \texttt{scripts/run\_weu\_*.py}.
+\item Speed benchmarks: \texttt{scripts/bench\_weu\_cpu.py},
+\texttt{bench\_weu\_cpu\_int4.py}, \texttt{bench\_weu\_c/bench.c},
+\texttt{bench\_weu\_c/bench\_avx2.c}, \texttt{bench\_weu\_offload2.py},
+\texttt{bench\_weu\_gpu\_scale.py}, \texttt{bench\_weu\_batch\_graph2.py}.
+\item C library and bindings: \texttt{weu-core/native/weu.c} (scalar and AVX2
+paths), \texttt{weu-core/python/weu/},
+\texttt{weu-core/tests/test\_against\_torch.py}.
+\item Raw artifacts: \texttt{runs/} (per-arm \texttt{metrics.jsonl} and
+\texttt{report.json}), \texttt{runs/weu\_*/summary.json}.
+\item Figures: \texttt{paper/make\_figs.py} regenerates every figure from the above
+JSON and JSONL files.
+\end{itemize}
+
+\section{Conclusion}\label{sec:conclusion}
+
+WEU puts two roles inside one operator. An ANN side owns and trains the FFN
+weight blocks, and an SNN side decides, in discrete time, which of those blocks
+each token actually reads. A proportional controller placed outside the
+gradient system pins the measured firing ratio to a chosen target, so the
+operator exposes $\rho^{*}$ as a runtime knob for how many weight bytes move per
+token, with no weight surgery after training.
+
+The experiments map where that knob works and where it does not. Control is
+reliable on the toy scales where the full membrane gate runs, within $\pm 6\%$
+of the target, and relativizing the emission quantum rescues the controller from
+a pinned-floor failure. Quality is nearly free on saturated tasks, at most
+$0.3\%$ perplexity, and pays a constant, scale-dependent price on capacity-bound
+text. Speed is where the hardware setting decides the outcome. On CPU the
+saving approaches the $1/\rho$ bound and stacks multiplicatively with int4,
+which gives the $\times 5.9$--$8.5$ end-to-end numbers; PCIe offload nearly
+halves step time at $\rho=0.35$; GPU-resident weights only turn profitable past
+dim $\approx 5500$--$6100$, and batched GPU inference needs blocks of at least
+256 and $\rho\le 0.35$. On a real 1.5B model a trainable block gate matches a
+learning-rate-tuned dense baseline, but that arm covers quality alone and saves
+no wall-clock.
+
+What this paper offers is a measured boundary map for one runtime bandwidth knob,
+not a claim of superiority over existing sparsity operators. Three pieces of work
+would move it from a validated design toward a deployable library: a fused GPU
+kernel or mega-kernel that removes the per-block launch floor, quality
+extrapolation beyond 1.5B under tuned-versus-tuned settings, and integration into
+an existing inference stack such as llama.cpp. Until those exist, the strongest
+use case is CPU and offloaded decoding, where bandwidth rather than kernel
+overhead sets the price of a token.
+
+\section*{Acknowledgments}
+
+The 1.5B three-arm comparison was run on a free A10 (24GB) instance provided by
+ModelScope; every other experiment was run on a local RTX 3060 Laptop 6GB with a
+Ryzen 7 5800H. The base model Qwen2.5 was open-sourced by the Qwen team. The
+operator implementation, the C library and all figure scripts are provided
+alongside this paper.
+
+Generative AI tools assisted with language editing and figure preparation. The
+author checked every claim, number and reference in the final text and takes
+full responsibility for the content.
+
+\begin{thebibliography}{99}
+
+\bibitem{moe}
+N.~Shazeer, A.~Mirhoseini, K.~Maziarz, A.~Davis, Q.~Le, G.~Hinton, and J.~Dean.
+\emph{Outrageously Large Neural Networks: The Sparsely-Gated Mixture-of-Experts
+Layer}. ICLR, 2017. arXiv:1701.06538.
+
+\bibitem{switch}
+W.~Fedus, B.~Zoph, and N.~Shazeer.
+\emph{Switch Transformers: Scaling to Trillion Parameter Models with Simple and
+Efficient Sparsity}. Journal of Machine Learning Research, 23(120):1--39, 2022.
+arXiv:2101.03961.
+
+\bibitem{megablocks}
+T.~Gale, D.~Narayanan, C.~Young, and M.~Zaharia.
+\emph{MegaBlocks: Efficient Sparse Training with Block-Sparse Matrices}. MLSys,
+2023. arXiv:2211.15841.
+
+\bibitem{dejavu}
+Z.~Liu, J.~Wang, T.~Dao, T.~Zhou, B.~Yuan, Z.~Zhao, B.~Chen, T.~Mao, C.~Zhou,
+C.~Ruan, Y.~Li, F.~Wei, and H.~Chen.
+\emph{Deja Vu: Contextual Sparsity for Efficient LLMs at Inference Time}. ICML,
+2023. arXiv:2310.17157.
+
+\bibitem{cats}
+J.~Lee, W.~Lee, J.~Zhang, A.~Tiwari, and A.~Mirhoseini.
+\emph{CATS: Contextually-Aware Thresholding for Sparsity in Large Language
+Models}. COLM, 2024. arXiv:2404.08763.
+
+\bibitem{teal}
+J.~Liu, P.~Ponnusamy, Y.~Cai, Z.~Guo, Y.~Kim, and B.~Athiwaratkun.
+\emph{TEAL: Training-Free Activation Sparsity in Large Language Models}. ICLR
+(Spotlight), 2025. arXiv:2408.14690.
+
+\bibitem{powerinfer}
+Y.~Song, Z.~Mi, H.~Xie, and H.~Chen.
+\emph{PowerInfer: Fast Large Language Model Serving with a Consumer-grade GPU}.
+SOSP, 2024. arXiv:2312.12456.
+
+\bibitem{relustrikes}
+S.~I.~Mirzadeh, K.~Alizadeh, M.~Farajtabar, A.~Tuzel, Y.~Cheng, H.~Cho, and
+M.~Rastegari.
+\emph{ReLU Strikes Back: Exploiting Activation Sparsity in Large Language
+Models}. arXiv:2310.04564 (preprint).
+
+\bibitem{sparsegpt}
+E.~Frantar and D.~Alistarh.
+\emph{SparseGPT: Massive Language Models Can Be Accurately Pruned in One-Shot}.
+ICML, 2023. arXiv:2301.00774.
+
+\bibitem{wanda}
+M.~Sun, Z.~Liu, A.~Bair, and J.~Z.~Kolter.
+\emph{A Simple and Effective Pruning Approach for Large Language Models}. ICLR,
+2024. arXiv:2306.11695.
+
+\bibitem{gptq}
+E.~Frantar, S.~Ashkboos, T.~Hoefler, and D.~Alistarh.
+\emph{GPTQ: Accurate Post-Training Quantization for Generative Pre-trained
+Transformers}. ICLR, 2023. arXiv:2210.17323.
+
+\bibitem{bengio}
+Y.~Bengio, N.~L\'eonard, and A.~Courville.
+\emph{Estimating or Propagating Gradients Through Stochastic Neurons for
+Conditional Computation}. arXiv:1308.3432.
+
+\bibitem{roofline}
+S.~Williams, A.~Waterman, and D.~Patterson.
+\emph{Roofline: An Insightful Visual Performance Model for Multicore
+Architectures}. Communications of the ACM, 52(4):65--76, 2009.
+
+\bibitem{sdtrv2}
+M.~Yao, J.~Hu, Z.~Zhou, L.~Zhu, S.~Guo, Z.~Du, H.~Gao, S.~Xu, B.~Xu, J.~Li,
+W.~Luo, C.~Ruan, Y.~Chen, B.~Xu, Z.~Zhou, G.~Li, H.~Zhang, X.~Wang, W.~Li,
+M.~Li, and B.~Yang.
+\emph{Spike-driven Transformer V2: Meta Spiking Neural Network Architecture
+Inspired by Brain Dynamics}. ICLR, 2024. arXiv:2404.03663.
+
+\bibitem{mamba}
+A.~Gu and T.~Dao.
+\emph{Mamba: Linear-Time Sequence Modeling with Selective State Spaces}. COLM,
+2024. arXiv:2312.00752.
+
+\bibitem{qwen25}
+Qwen Team.
+\emph{Qwen2.5 Technical Report}. arXiv:2412.15115.
+
+\end{thebibliography}
+
+\end{document}
