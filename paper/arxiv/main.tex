@@ -16,40 +16,35 @@ COFCO Joycome (Henan) Co., Ltd.\\
 \maketitle
 
 \begin{abstract}
-Autoregressive decoding at batch size one is bandwidth-bound: every generated token
-streams the full weight set through the memory hierarchy at near-zero arithmetic
-intensity. There is a degree of freedom here that has seen little use: how many of
-those weight bytes a token actually has to read. The \emph{Weight Emission Unit}
-(WEU) puts two roles in one operator. An ANN side owns and trains the FFN weight
-blocks. An SNN side integrates a leaky membrane potential per block and decides, in
-discrete time, whether the block is emitted as a spike. The decision comes
-\emph{before} the matrix multiplication and is block-granular, so a silent block is
-never read and never multiplied. ``Whether to emit'' then sets the FLOPs and bytes
-directly. A proportional controller outside the gradient system pins the measured
-firing ratio to a target $\rho^{*}$, which becomes the compute-budget knob.
+Autoregressive decoding at batch size one is bandwidth-bound: each token
+streams every weight through the memory hierarchy at near-zero arithmetic
+intensity. One degree of freedom remains underused: how many weight bytes a
+token must read. The \emph{Weight Emission Unit} (WEU) fuses two roles in one
+operator. An ANN side owns and trains FFN weight blocks; an SNN side keeps a
+leaky membrane potential per block and decides per discrete step whether it
+spikes. The decision precedes the matmul at block granularity: a silent block is
+neither read nor multiplied, so firing directly sets FLOPs and bytes. A
+proportional controller outside the gradient path pins the measured firing ratio
+to a target $\rho^{*}$.
 
-Three groups of results follow, each with a boundary of its own. (1) \emph{Controllability}: across two
-model scales, three targets and two corpora, the measured firing ratio stays within
-$\pm 6\%$ of $\rho^{*}$; relativizing the emission quantum pulls the controller
-back from a pinned-floor failure (firing ratio 0.141) to the fixed point
-(0.48--0.56). (2) \emph{Quality}: on capacity-rich saturated tasks, $\rho^{*}=0.5$
-costs at most $0.3\%$ (three-seed mean $+0.20\%$; $+0.15\%$ at 6000 steps); on
-capacity-bound open text, $\rho^{*}=0.5$ pays a constant $+0.77$ nats that does not
-shrink with a $3\times$ longer budget and deepens with model scale ($+1.30$ nats at
-dim512/L8). On a real Qwen2.5-1.5B, 3000 steps of continual training bring a
-trainable block gate with LoRA (ppl 1.4970) level with a learning-rate-tuned
-dense baseline (1.5376), $2.6\%$ better; that arm substitutes a
-magnitude-plus-bias gate for the full membrane gate, so it covers quality only
-and saves no wall-clock (\S\ref{sec:real}). (3) \emph{Speed}: realization
-depends on the arena: CPU fp32 $\times 1.4$--$2.0$ (a C implementation reaches
-$\times 2.04$, $102\%$ of the
-$1/\rho$ bound), int4 with AVX2 $\times 5.9$--$8.5$, GPU offload
-(model larger than VRAM) $\times 1.99$ at $\rho=0.35$, while GPU-resident weights
-only turn profitable beyond dim $\approx 5500$--$6100$.
+Three result groups follow, each with its own boundary. (1) \emph{Controllability}:
+across two model scales, three targets and two corpora, the firing ratio stays
+within $\pm 6\%$ of $\rho^{*}$; relativizing the emission quantum restores the
+fixed point (0.48--0.56) after a pinned-floor failure (0.141). (2) \emph{Quality}:
+on capacity-rich saturated tasks, $\rho^{*}=0.5$ costs at most $0.3\%$; on
+capacity-bound open text it pays a constant $+0.77$ nats that survives a
+$3\times$ longer budget and deepens with scale ($+1.30$ nats at dim512/L8). On
+Qwen2.5-1.5B, a trainable block gate with LoRA after 3000 steps (ppl 1.4970)
+matches an LR-tuned dense baseline (1.5376), $2.6\%$ better; this arm uses a
+magnitude-plus-bias gate rather than the membrane gate and saves no wall-clock.
+(3) \emph{Speed}: gains are arena-dependent: CPU fp32 $\times 1.4$--$2.0$ (a C
+kernel reaches $\times 2.04$, $102\%$ of the $1/\rho$ bound), int4 with AVX2
+$\times 5.9$--$8.5$, GPU offload beyond VRAM $\times 1.99$ at $\rho=0.35$, while
+GPU-resident weights pay off only beyond dim $\approx 5500$--$6100$.
 
-WEU is a \emph{runtime bandwidth knob}, not a quality improvement. How many bytes
-must be read becomes a quantity that can be set continuously at inference, with no
-weight surgery after training. Task capacity sets where the cost lands.
+WEU is a \emph{runtime bandwidth knob}, not a quality improvement: bytes read
+become a quantity set continuously at inference, with no post-training weight
+surgery, and task capacity sets where the cost lands.
 \end{abstract}
 
 \textbf{Keywords:} block sparsity, dynamic routing, spiking neurons, bandwidth-bound
